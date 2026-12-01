@@ -2,7 +2,7 @@ package com.seshat.ingestion.controller;
 
 import com.seshat.ingestion.dto.LogBatchRequest;
 import com.seshat.ingestion.dto.LogBatchResponse;
-import com.seshat.ingestion.service.LogBatchStorageService;
+import com.seshat.ingestion.service.KafkaLogBatchIngestionService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -16,10 +16,10 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/logs/batches")
 public class LogBatchController {
 
-    private final LogBatchStorageService storageService;
+    private final KafkaLogBatchIngestionService ingestionService;
 
-    public LogBatchController(LogBatchStorageService storageService) {
-        this.storageService = storageService;
+    public LogBatchController(KafkaLogBatchIngestionService ingestionService) {
+        this.ingestionService = ingestionService;
     }
 
     @PostMapping(
@@ -29,14 +29,9 @@ public class LogBatchController {
     public ResponseEntity<LogBatchResponse> receive(
             @Valid @RequestBody LogBatchRequest request
     ) {
-        var result = storageService.store(request);
+        int acceptedCount = ingestionService.ingest(request);
 
-        var response = new LogBatchResponse(
-                result.accountedCount(),
-                result.insertedCount(),
-                result.duplicateCount()
-        );
-
-        return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .body(new LogBatchResponse(acceptedCount));
     }
 }

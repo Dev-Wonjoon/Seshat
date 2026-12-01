@@ -5,35 +5,41 @@ spring:
   elasticsearch:
     uris: http://127.0.0.1:9200
 
-  datasource:
-    url: "jdbc:sqlite:./seshat-queue.db?journal_mode=WAL&synchronous=FULL&busy_timeout=5000"
-    driver-class-name: org.sqlite.JDBC
-    hikari:
-      maximum-pool-size: 1
-      minimum-idle: 1
+  kafka:
+    bootstrap-servers: "${SESHAT_KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:9092}"
+    admin:
+      auto-create: false
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        max.request.size: 33554432
+        buffer.memory: 67108864
 
-  sql:
-    init:
-      mode: always
-      schema-locations: classpath:schema.sql
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
 
 seshat:
   ingestion:
     max-request-bytes: 33554432
 
-  queue:
-    worker-enabled: false
-    worker-delay-ms: 100
-
-  repair:
-    enabled: "${SESHAT_REPAIR_ENABLED:false}"
-    scheduler-enabled: true
-    provider: "${SESHAT_REPAIR_PROVIDER:openAiCompatibleRepair}"
-    poll-delay-ms: 1000
-    timeout-ms: 5000
-    max-attempts: 3
-    retry-delay-ms: 1000
-    http:
-      endpoint: "${SESHAT_REPAIR_HTTP_ENDPOINT:}"
-      model: "${SESHAT_REPAIR_HTTP_MODEL:}"
-      api-key: "${SESHAT_REPAIR_HTTP_API_KEY:}"
+  kafka:
+    ingestion-topic: "${SESHAT_KAFKA_INGESTION_TOPIC:seshat.logs.ingest.v1}"
+    failure-topic: "${SESHAT_KAFKA_FAILURE_TOPIC:seshat.logs.failed.v1}"
+    transaction-id-prefix: "${SESHAT_KAFKA_TRANSACTION_ID_PREFIX:seshat-ingest-}"
+    consumer-enabled: "${SESHAT_KAFKA_CONSUMER_ENABLED:false}"
+    consumer-group-id: "${SESHAT_KAFKA_CONSUMER_GROUP_ID:seshat-log-consumer-v1}"
+    consumer-concurrency: "${SESHAT_KAFKA_CONSUMER_CONCURRENCY:1}"
+    max-poll-records: "${SESHAT_KAFKA_MAX_POLL_RECORDS:500}"
+    poll-timeout-ms: "${SESHAT_KAFKA_POLL_TIMEOUT_MS:250}"
+    fetch-max-bytes: "${SESHAT_KAFKA_FETCH_MAX_BYTES:33554432}"
+    outage-retry-delay-ms: "${SESHAT_KAFKA_OUTAGE_RETRY_DELAY_MS:1000}"
+    retry-delays-ms:
+      - 1000
+      - 2000
+      - 4000

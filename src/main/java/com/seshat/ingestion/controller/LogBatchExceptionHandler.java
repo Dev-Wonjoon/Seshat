@@ -1,15 +1,13 @@
 package com.seshat.ingestion.controller;
 
 import com.seshat.ingestion.dto.ApiError;
-import com.seshat.ingestion.service.EventIdConflictException;
 import jakarta.validation.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
-import org.springframework.transaction.TransactionException;
+import org.springframework.kafka.KafkaException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -33,22 +31,12 @@ public class LogBatchExceptionHandler {
         );
     }
 
-    @ExceptionHandler(EventIdConflictException.class)
-    public ResponseEntity<ApiError> eventConflict() {
-        return ResponseEntity.status(HttpStatus.CONFLICT).body(
-                new ApiError(
-                        "EVENT_ID_CONFLICT",
-                        "An event ID is already stored with different content or mode."
-                )
-        );
-    }
-
     @ExceptionHandler({
-            DataAccessException.class,
-            TransactionException.class
+            KafkaException.class,
+            org.apache.kafka.common.KafkaException.class
     })
     public ResponseEntity<ApiError> storageFailure(Exception exception) {
-        log.error("Failed to persist log batch.", exception);
+        log.error("Failed to publish log batch to Kafka.", exception);
 
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(
                 new ApiError(

@@ -1,6 +1,5 @@
 package com.seshat.storage.elasticsearch;
 
-import com.seshat.queue.PreparedLogEvent;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
@@ -9,6 +8,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.UUID;
 
 @Component
 public class ElasticsearchDocumentFactory {
@@ -21,16 +21,15 @@ public class ElasticsearchDocumentFactory {
         this.mapper = mapper;
     }
 
-    public String documentId(PreparedLogEvent event) {
+    public String documentId(String runId, String sourceId, UUID eventId) {
         byte[] identity = mapper.writeValueAsBytes(List.of(
-                event.runId(),
-                event.sourceId(),
-                event.eventId().toString()
+                runId,
+                sourceId,
+                eventId.toString()
         ));
 
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(identity);
-
             return HexFormat.of().formatHex(hash);
         } catch (NoSuchAlgorithmException exception) {
             throw new IllegalStateException(
@@ -40,7 +39,11 @@ public class ElasticsearchDocumentFactory {
         }
     }
 
-    public ObjectNode document(PreparedLogEvent event) {
+    public String documentId(StorageLogEvent event) {
+        return documentId(event.runId(), event.sourceId(), event.eventId());
+    }
+
+    public ObjectNode document(StorageLogEvent event) {
         ObjectNode document = event.result().deepCopy();
 
         document.put("run_id", event.runId());
@@ -53,6 +56,12 @@ public class ElasticsearchDocumentFactory {
         }
 
         return document;
+    }
+
+    public ObjectNode canonicalComparisonDocument(ObjectNode storedOrPrepared) {
+        ObjectNode normalized = storedOrPrepared.deepCopy();
+        normalized.remove(RAW_PREVIEW);
+        return normalized;
     }
 
     private static String preview(String raw) {

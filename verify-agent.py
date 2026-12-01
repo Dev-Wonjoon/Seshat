@@ -1293,7 +1293,7 @@ class Suite:
         self.sequence += 1
         path = self.output / f"{self.sequence:02d}-{label}.log"
 
-        agent = main_class == "com.seshat.agent.AgentMain"
+        agent = main_class == "com.seshat.ibis.AgentMain"
         if agent and self.agent_jar is not None:
             launch = ["-jar", str(self.agent_jar)]
         else:
@@ -1411,7 +1411,7 @@ class Suite:
 
         case["process"] = self.spawn(
             case["run"],
-            "com.seshat.agent.AgentMain",
+            "com.seshat.ibis.AgentMain",
             [
                 case["run"],
                 "source-01",

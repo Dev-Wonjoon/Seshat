@@ -1,8 +1,7 @@
 package com.seshat.control;
 
-import com.seshat.agent.AgentMain;
+import com.seshat.ibis.AgentMain;
 import com.seshat.control.dto.AgentControlMessages.Command;
-import com.seshat.control.dto.AgentControlMessages.CommandPhase;
 import com.seshat.control.dto.AgentControlMessages.StatusResponse;
 import com.seshat.control.dto.AgentControlMessages.Target;
 import com.seshat.ingestion.dto.ParsingMode;
@@ -10,13 +9,18 @@ import com.seshat.monitoring.AgentStatusService;
 import com.seshat.monitoring.AgentStatusService.ControlCpuSample;
 import com.seshat.monitoring.SystemStatusService;
 import com.seshat.monitoring.dto.SystemStatusResponse;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.env.Environment;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.test.EmbeddedKafkaBroker;
+import org.springframework.kafka.test.context.EmbeddedKafka;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import tools.jackson.databind.json.JsonMapper;
@@ -30,7 +34,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,10 +56,9 @@ import static org.mockito.Mockito.when;
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
                 "server.address=127.0.0.1",
-                "spring.datasource.url=jdbc:sqlite::memory:",
-                "spring.datasource.hikari.maximum-pool-size=1",
-                "spring.datasource.hikari.minimum-idle=1",
-                "seshat.queue.worker-enabled=false",
+                "spring.kafka.bootstrap-servers=${spring.embedded.kafka.brokers}",
+                "seshat.kafka.ingestion-topic=seshat.logs.ingest.auto-mode-test",
+                "seshat.kafka.consumer-enabled=false",
                 "seshat.control.auto.enabled=true",
                 "seshat.control.auto.central-low=0.40",
                 "seshat.control.auto.central-high=0.80",
@@ -61,7 +67,19 @@ import static org.mockito.Mockito.when;
                 "seshat.control.auto.minimum-hold-ms=500"
         }
 )
+@EmbeddedKafka(
+        partitions = 3,
+        topics = {"seshat.logs.ingest.auto-mode-test"},
+        brokerProperties = {
+                "transaction.state.log.replication.factor=1",
+                "transaction.state.log.min.isr=1",
+                "offsets.topic.replication.factor=1"
+        }
+)
+@DirtiesContext
 class AutoModeHttpIntegrationTest {
+
+    private static final String TOPIC = "seshat.logs.ingest.auto-mode-test";
 
     @TempDir
     Path directory;
@@ -70,7 +88,7 @@ class AutoModeHttpIntegrationTest {
     private Environment environment;
 
     @Autowired
-    private JdbcTemplate jdbc;
+    private EmbeddedKafkaBroker embeddedKafka;
 
     @Autowired
     private JsonMapper mapper;
@@ -85,24 +103,34 @@ class AutoModeHttpIntegrationTest {
     private final UUID centralMetricsId = UUID.randomUUID();
     private final AtomicReference<Loads> loads = new AtomicReference<>(new Loads(0.60, 0.60));
     private final AtomicReference<Throwable> agentFailure = new AtomicReference<>();
+    private final List<StoredEvent> observed = new ArrayList<>();
+    private KafkaConsumer<String, String> consumer;
     private Thread agent;
 
     @AfterEach
-    void stopAgent() throws InterruptedException {
-        if (agent != null) {
-            agent.interrupt();
-            assertTrue(agent.join(Duration.ofSeconds(45)), "에이전트 종료 시간 초과");
+    void tearDown() throws InterruptedException {
+        try {
+            if (agent != null) {
+                agent.interrupt();
+                assertTrue(agent.join(Duration.ofSeconds(45)), "에이전트 종료 시간 초과");
+            }
+        } finally {
+            if (consumer != null) {
+                consumer.close();
+            }
         }
     }
 
     @Test
-    void 양방향_자동_명령을_새_배치에_적용하고_SQLite에_보관한다() throws Exception {
+    void 양방향_자동_명령을_새_배치에_적용하고_Kafka에_발행한다() throws Exception {
         when(systems.snapshot()).thenAnswer(invocation -> centralSample());
         doAnswer(invocation -> {
             var actual = (ControlCpuSample) invocation.callRealMethod();
             // 실제 하트비트의 대상 일치와 유효 기간을 사용한다.
             return new ControlCpuSample(loads.get().agent(), actual.validForMs());
         }).when(agents).controlCpuSample(anyString(), anyString(), any(UUID.class));
+
+        consumer = openCommittedConsumer();
 
         String base = "http://127.0.0.1:" + environment.getRequiredProperty("local.server.port");
         Path source = Files.createFile(directory.resolve("input.ndjson"));
@@ -121,17 +149,17 @@ class AutoModeHttpIntegrationTest {
                     .findFirst()
                     .orElse(null));
 
-            assertEquals(CENTRAL.name(), waitRows(1).getFirst().mode());
+            assertEquals(CENTRAL.name(), waitEvents(1).getFirst().mode());
 
             loads.set(new Loads(0.90, 0.20));
             var toAgent = waitPending(client, base, target, AGENT);
             assertEquals(CENTRAL, toAgent.appliedMode());
             assertEquals("CENTRAL_BUSY_AGENT_AVAILABLE", toAgent.commandReason());
-            assertEquals(1, rows().size());
+            assertEquals(1, pollEvents().size());
 
             append(source, offloaded);
             waitApplied(client, base, target, toAgent.command());
-            assertEquals(AGENT.name(), waitRows(2).get(1).mode());
+            assertEquals(AGENT.name(), waitEvents(2).get(1).mode());
 
             loads.set(new Loads(0.20, 0.90));
             var toCentral = waitPending(client, base, target, CENTRAL);
@@ -142,21 +170,35 @@ class AutoModeHttpIntegrationTest {
                     toAgent.command().id().commandVersion() + 1L,
                     toCentral.command().id().commandVersion()
             );
-            assertEquals(2, rows().size());
+            assertEquals(2, pollEvents().size());
 
             append(source, returned);
             waitApplied(client, base, target, toCentral.command());
 
-            var stored = waitRows(3);
+            var stored = waitEvents(3);
             assertEquals(
                     List.of("CENTRAL", "AGENT", "CENTRAL"),
-                    stored.stream().map(StoredRow::mode).toList()
+                    stored.stream().map(StoredEvent::mode).toList()
             );
-            assertEquals(3L, stored.stream().map(StoredRow::eventId).distinct().count());
-            assertEquals(baseline, mapper.readTree(stored.get(0).payload()).path("raw").stringValue());
-            assertEquals(offloaded, mapper.readTree(stored.get(1).payload()).path("raw").stringValue());
-            assertEquals(returned, mapper.readTree(stored.get(2).payload()).path("raw").stringValue());
+            assertEquals(3L, stored.stream().map(StoredEvent::eventId).distinct().count());
+            assertEquals(baseline, stored.get(0).raw());
+            assertEquals(offloaded, stored.get(1).raw());
+            assertEquals(returned, stored.get(2).raw());
         }
+    }
+
+    private KafkaConsumer<String, String> openCommittedConsumer() {
+        Map<String, Object> props = new HashMap<>();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, embeddedKafka.getBrokersAsString());
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, "auto-mode-verify-" + UUID.randomUUID());
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        var created = new KafkaConsumer<String, String>(props);
+        created.subscribe(List.of(TOPIC));
+        return created;
     }
 
     private SystemStatusResponse centralSample() {
@@ -231,26 +273,25 @@ class AutoModeHttpIntegrationTest {
         return mapper.readValue(response.body(), StatusResponse.class);
     }
 
-    private List<StoredRow> rows() {
-        return jdbc.query("""
-                SELECT event_id, mode, payload_json
-                FROM log_queue
-                WHERE run_id = ?
-                ORDER BY id
-                """,
-                (row, index) -> new StoredRow(
-                        row.getString("event_id"),
-                        row.getString("mode"),
-                        row.getString("payload_json")
-                ),
-                runId
-        );
+    private List<StoredEvent> pollEvents() {
+        var polled = consumer.poll(Duration.ofMillis(150));
+        for (var record : polled) {
+            if (record.key() != null && record.key().startsWith(runId + ":")) {
+                var node = mapper.readTree(record.value());
+                observed.add(new StoredEvent(
+                        node.path("event_id").stringValue(),
+                        node.path("mode").stringValue(),
+                        node.path("raw").stringValue()
+                ));
+            }
+        }
+        return List.copyOf(observed);
     }
 
-    private List<StoredRow> waitRows(int count) throws Exception {
-        return await("SQLite 이벤트 " + count + "건", () -> {
-            var stored = rows();
-            assertTrue(stored.size() <= count, "예상보다 많은 로그가 보관됐다.");
+    private List<StoredEvent> waitEvents(int count) throws Exception {
+        return await("Kafka 이벤트 " + count + "건", () -> {
+            var stored = pollEvents();
+            assertTrue(stored.size() <= count, "예상보다 많은 로그가 발행됐다.");
             return stored.size() == count ? stored : null;
         });
     }
@@ -276,6 +317,6 @@ class AutoModeHttpIntegrationTest {
     private record Loads(double central, double agent) {
     }
 
-    private record StoredRow(String eventId, String mode, String payload) {
+    private record StoredEvent(String eventId, String mode, String raw) {
     }
 }

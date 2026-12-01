@@ -22,7 +22,7 @@ def windowsHost = System.getProperty('os.name').toLowerCase(Locale.ROOT).startsW
 tasks.register('runAgent', JavaExec) {
 	dependsOn classes
 	classpath = sourceSets.main.runtimeClasspath
-	mainClass = 'com.seshat.agent.AgentMain'
+	mainClass = 'com.seshat.ibis.AgentMain'
 	if (windowsHost) {
 		jvmArgs '--enable-native-access=ALL-UNNAMED'
 	}
@@ -37,17 +37,17 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-data-elasticsearch'
 	implementation 'org.springframework.boot:spring-boot-starter-validation'
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
-	implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+	implementation 'org.springframework.boot:spring-boot-starter-kafka'
 	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0'
 	implementation 'commons-io:commons-io:2.22.0'
 	compileOnly 'org.projectlombok:lombok'
-	runtimeOnly 'org.xerial:sqlite-jdbc'
 	developmentOnly 'org.springframework.boot:spring-boot-devtools'
 	annotationProcessor 'org.projectlombok:lombok'
 	testImplementation 'org.springframework.boot:spring-boot-starter-actuator-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-data-elasticsearch-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-validation-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+	testImplementation 'org.springframework.boot:spring-boot-starter-kafka-test'
 	testCompileOnly 'org.projectlombok:lombok'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 	testAnnotationProcessor 'org.projectlombok:lombok'
@@ -77,7 +77,7 @@ tasks.register('agentJar', org.springframework.boot.gradle.tasks.bundling.BootJa
 	dependsOn tasks.named('classes')
 	archiveFileName.set('agent.jar')
 	targetJavaVersion.set(JavaVersion.VERSION_25)
-	mainClass.set('com.seshat.agent.AgentMain')
+	mainClass.set('com.seshat.ibis.AgentMain')
 	classpath = configurations.agentRuntimeClasspath
 	includeTools.set(false)
 	layered {
@@ -87,7 +87,7 @@ tasks.register('agentJar', org.springframework.boot.gradle.tasks.bundling.BootJa
 	bootInf {
 		into('classes') {
 			from(sourceSets.main.output.classesDirs) {
-				include 'com/seshat/agent/**'
+				include 'com/seshat/ibis/**'
 				include 'com/seshat/processing/**'
 				include 'com/seshat/ingestion/dto/**'
 				include 'com/seshat/control/dto/AgentControlMessages*.class'

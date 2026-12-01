@@ -1,14 +1,16 @@
 package com.seshat.queue.controller;
 
+import co.elastic.clients.elasticsearch._types.ElasticsearchException;
 import com.seshat.ingestion.dto.ApiError;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+import java.io.IOException;
 
 @RestControllerAdvice(assignableTypes = QueueStatsController.class)
 public class QueueStatsExceptionHandler {
@@ -27,8 +29,12 @@ public class QueueStatsExceptionHandler {
         );
     }
 
-    @ExceptionHandler(DataAccessException.class)
-    public ResponseEntity<ApiError> storageFailure(DataAccessException e) {
+    @ExceptionHandler({
+            ElasticsearchException.class,
+            IOException.class,
+            IllegalStateException.class
+    })
+    public ResponseEntity<ApiError> storageFailure(Exception e) {
         log.error("Failed to read queue statistics", e);
 
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)

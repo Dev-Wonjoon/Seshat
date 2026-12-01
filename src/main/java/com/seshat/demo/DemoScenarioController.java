@@ -417,10 +417,10 @@ public class DemoScenarioController {
             throws IOException, InterruptedException {
         await(process, () -> {
             var result = stats.getStats(runId);
-            if (result.storageFailedCount() > 0 || result.totalCount() > expected) {
-                throw new IllegalStateException("시연 로그의 저장 실패 또는 초과 수신을 확인했습니다.");
+            if (result.failedTopicCount() > 0 || result.storedCount() > expected) {
+                throw new IllegalStateException("시연 로그의 저장 실패 또는 초과 저장을 확인했습니다.");
             }
-            return result.totalCount() == expected && result.completedCount() == expected;
+            return result.storedCount() == expected;
         }, "저장 완료 대기 시간이 초과됐습니다.", DRAIN_LIMIT);
     }
 

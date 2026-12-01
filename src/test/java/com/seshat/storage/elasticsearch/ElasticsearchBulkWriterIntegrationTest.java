@@ -5,7 +5,6 @@ import com.seshat.ingestion.dto.ParseStatus;
 import com.seshat.ingestion.dto.ParsingMode;
 import com.seshat.logs.dto.LogChunkRequest;
 import com.seshat.logs.service.LogQueryService;
-import com.seshat.queue.PreparedLogEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -33,12 +32,7 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest(properties = {
-        "spring.datasource.url=jdbc:sqlite::memory:",
-        "spring.datasource.hikari.maximum-pool-size=1",
-        "spring.datasource.hikari.minimum-idle=1",
-        "spring.datasource.hikari.pool-name=elasticsearch-writer-test"
-})
+@SpringBootTest
 class ElasticsearchBulkWriterIntegrationTest {
 
     private static final String INDEX = ElasticsearchBulkWriter.INDEX;
@@ -51,6 +45,7 @@ class ElasticsearchBulkWriterIntegrationTest {
 
     @Autowired
     private ElasticsearchClient client;
+
     @Autowired
     private LogQueryService queries;
 
@@ -98,23 +93,20 @@ class ElasticsearchBulkWriterIntegrationTest {
         var original = prepared(1, success("{}"));
 
         var variants = List.of(
-                new PreparedLogEvent(
-                        1, runId + "-other", "source-01",
+                new StorageLogEvent(
+                        runId + "-other", "source-01",
                         original.eventId(), ParsingMode.CENTRAL,
-                        original.result(),
-                        original.attemptCount()
+                        original.result()
                 ),
-                new PreparedLogEvent(
-                        1, runId, "source-02",
+                new StorageLogEvent(
+                        runId, "source-02",
                         original.eventId(), ParsingMode.CENTRAL,
-                        original.result(),
-                        original.attemptCount()
+                        original.result()
                 ),
-                new PreparedLogEvent(
-                        1, runId, "source-01",
+                new StorageLogEvent(
+                        runId, "source-01",
                         new UUID(0, 2), ParsingMode.CENTRAL,
-                        original.result(),
-                        original.attemptCount()
+                        original.result()
                 )
         );
 
@@ -127,19 +119,15 @@ class ElasticsearchBulkWriterIntegrationTest {
     }
 
     @Test
-    void 큐_ID가_바뀌어도_같은_이벤트는_같은_ES_문서를_갱신한다()
+    void 같은_이벤트의_재전송은_409를_반환하고_mget으로_기존_문서를_대조할_수_있다()
             throws Exception {
-
         var original = prepared(1, success("{\"message\":\"ok\"}"));
-
-        var replay = new PreparedLogEvent(
-                999,
+        var replay = new StorageLogEvent(
                 original.runId(),
                 original.sourceId(),
                 original.eventId(),
                 original.mode(),
-                original.result().deepCopy(),
-                original.attemptCount()
+                original.result().deepCopy()
         );
 
         assertEquals(
@@ -147,16 +135,23 @@ class ElasticsearchBulkWriterIntegrationTest {
                 documents.documentId(replay)
         );
 
-        var first = write(original).getFirst();
-        var second = write(replay).getFirst();
+        var first = create(original).getFirst();
+        var second = create(replay).getFirst();
 
         assertTrue(first.successful());
-        assertTrue(second.successful());
         assertEquals(201, first.status());
-        assertEquals(200, second.status());
+        assertFalse(second.successful());
+        assertEquals(409, second.status());
+        assertEquals("version_conflict_engine_exception", second.errorType());
         assertEquals(first.documentId(), second.documentId());
 
-        // 검색 기반 count를 위해 테스트에서만 갱신을 기다린다.
+        var fetched = writer.fetchDocuments(List.of(first.documentId()));
+        assertTrue(fetched.containsKey(first.documentId()));
+        assertEquals(
+                documents.canonicalComparisonDocument(documents.document(original)),
+                documents.canonicalComparisonDocument(fetched.get(first.documentId()))
+        );
+
         client.indices().refresh(request -> request.index(INDEX));
 
         long count = client.count(request -> request
@@ -177,13 +172,13 @@ class ElasticsearchBulkWriterIntegrationTest {
                 .mapToObj(sequence -> prepared(sequence, payload))
                 .toList();
         try {
-            var results = writer.write(batch);
+            var results = writer.create(batch);
 
             assertEquals(10_000, results.size());
-            assertTrue(results.stream().allMatch(BulkItemResult::successful));
+            assertTrue(results.stream().allMatch(StorageWriteResult::successful));
             assertEquals(
-                    batch.stream().map(PreparedLogEvent::queueId).toList(),
-                    results.stream().map(BulkItemResult::queueId).toList()
+                    batch.stream().map(documents::documentId).toList(),
+                    results.stream().map(StorageWriteResult::documentId).toList()
             );
         } finally {
             client.indices().refresh(request -> request.index(INDEX));
@@ -196,21 +191,20 @@ class ElasticsearchBulkWriterIntegrationTest {
     @Test
     void 일부_문서가_거절되면_항목별_성공과_실패를_구분한다()
             throws Exception {
-
         var good = prepared(1, success("{\"message\":\"ok\"}"));
         var bad = prepared(2, success("{}"));
 
         // dynamic: strict 매핑이 거절할 필드를 추가한다.
         bad.result().put("unexpected_field", true);
 
-        var results = write(good, bad);
+        var results = create(good, bad);
 
         assertEquals(2, results.size());
 
-        assertEquals(good.queueId(), results.get(0).queueId());
+        assertEquals(documents.documentId(good), results.get(0).documentId());
         assertTrue(results.get(0).successful());
 
-        assertEquals(bad.queueId(), results.get(1).queueId());
+        assertEquals(documents.documentId(bad), results.get(1).documentId());
         assertFalse(results.get(1).successful());
         assertEquals(400, results.get(1).status());
         assertNotNull(results.get(1).errorType());
@@ -250,7 +244,7 @@ class ElasticsearchBulkWriterIntegrationTest {
 
         var event = prepared(1, result);
 
-        assertTrue(write(event).getFirst().successful());
+        assertTrue(create(event).getFirst().successful());
 
         var source = storedSource(event);
 
@@ -285,7 +279,6 @@ class ElasticsearchBulkWriterIntegrationTest {
     @Test
     void 파싱_실패_이벤트도_ES에는_정상적으로_저장한다()
             throws Exception {
-
         String raw = "{\"message\":";
 
         var result = mapper.createObjectNode();
@@ -296,7 +289,7 @@ class ElasticsearchBulkWriterIntegrationTest {
                 .put("message", "Invalid JSON syntax.");
 
         var event = prepared(1, result);
-        var written = write(event).getFirst();
+        var written = create(event).getFirst();
 
         assertTrue(written.successful());
 
@@ -322,7 +315,7 @@ class ElasticsearchBulkWriterIntegrationTest {
         var result = mapper.createObjectNode()
                 .put("raw", raw)
                 .put("parse_status", "FAILED");
-        var newEvents = new ArrayList<PreparedLogEvent>();
+        var newEvents = new ArrayList<StorageLogEvent>();
         for (int sequence = 1; sequence <= 51; sequence++) {
             var event = prepared(sequence, result);
             String id = documents.documentId(event);
@@ -335,7 +328,7 @@ class ElasticsearchBulkWriterIntegrationTest {
                 newEvents.add(event);
             }
         }
-        assertTrue(writer.write(newEvents).stream().allMatch(BulkItemResult::successful));
+        assertTrue(writer.create(newEvents).stream().allMatch(StorageWriteResult::successful));
         client.indices().refresh(request -> request.index(INDEX));
 
         var first = queries.chunk(new LogChunkRequest(runId, null, null, null, null, null, null));
@@ -379,26 +372,21 @@ class ElasticsearchBulkWriterIntegrationTest {
         return result;
     }
 
-    private PreparedLogEvent prepared(long sequence, ObjectNode result) {
-        return new PreparedLogEvent(
-                sequence,
+    private StorageLogEvent prepared(long sequence, ObjectNode result) {
+        return new StorageLogEvent(
                 runId,
                 "source-01",
                 new UUID(0, sequence),
                 ParsingMode.CENTRAL,
-                result,
-                1
+                result
         );
     }
 
-    private List<BulkItemResult> write(
-            PreparedLogEvent... events
-    ) throws IOException {
+    private List<StorageWriteResult> create(StorageLogEvent... events) throws IOException {
         for (var event : events) {
             testDocumentIds.add(documents.documentId(event));
         }
-
-        return writer.write(List.of(events));
+        return writer.create(List.of(events));
     }
 
     private URI documentUri(String id) {
@@ -406,8 +394,7 @@ class ElasticsearchBulkWriterIntegrationTest {
         return URI.create(address + "/" + INDEX + "/_doc/" + id);
     }
 
-    private HttpResponse<byte[]> getDocument(String id)
-            throws Exception {
+    private HttpResponse<byte[]> getDocument(String id) throws Exception {
         var request = HttpRequest.newBuilder(documentUri(id))
                 .timeout(Duration.ofSeconds(10))
                 .GET()
@@ -419,8 +406,7 @@ class ElasticsearchBulkWriterIntegrationTest {
         );
     }
 
-    private JsonNode storedSource(PreparedLogEvent event)
-            throws Exception {
+    private JsonNode storedSource(StorageLogEvent event) throws Exception {
         var response = getDocument(documents.documentId(event));
 
         assertEquals(200, response.statusCode());
