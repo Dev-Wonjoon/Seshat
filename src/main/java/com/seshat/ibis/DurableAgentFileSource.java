@@ -35,6 +35,7 @@ public final class DurableAgentFileSource
 
     private static final int MAX_BATCH_SIZE = 50;
     private static final int MAX_LINE_BYTES = 4 * 1024 * 1024;
+    private static final int READ_BUFFER_BYTES = 256 * 1024;
 
     private static final long BATCH_WAIT_NANOS =
             Duration.ofMillis(200).toNanos();
@@ -129,7 +130,8 @@ public final class DurableAgentFileSource
             try {
                 long offset = start.offset();
                 boolean firstLine = offset == 0;
-                ByteBuffer readBuffer = ByteBuffer.allocate(8192);
+                byte[] rawBuffer = new byte[READ_BUFFER_BYTES];
+                ByteBuffer readBuffer = ByteBuffer.wrap(rawBuffer);
                 ByteArrayOutputStream line = new ByteArrayOutputStream();
 
                 while (!stopRequested.get()) {
@@ -162,24 +164,25 @@ public final class DurableAgentFileSource
                         continue;
                     }
 
-                    readBuffer.flip();
+                    int pos = 0;
+                    int limit = count;
 
-                    while (readBuffer.hasRemaining()
-                            && !stopRequested.get()) {
+                    while (pos < limit && !stopRequested.get()) {
+                        int newlineIndex = -1;
+                        for (int i = pos; i < limit; i++) {
+                            if (rawBuffer[i] == '\n') {
+                                newlineIndex = i;
+                                break;
+                            }
+                        }
 
-                        flushIfDue();
-
-                        int value = Byte.toUnsignedInt(
-                                readBuffer.get()
-                        );
-
-                        offset++;
-
-                        if (value != '\n') {
+                        if (newlineIndex < 0) {
+                            int chunkLen = limit - pos;
+                            int nextSize = line.size() + chunkLen;
                             // CRLF의 CR을 위해 줄 한도 뒤에 한 바이트를 허용한다.
-                            int maxBytes = MAX_LINE_BYTES
-                                    + (value == '\r' ? 1 : 0);
-                            if (line.size() >= maxBytes) {
+                            boolean trailingCrAtLimit = nextSize == MAX_LINE_BYTES + 1
+                                    && rawBuffer[limit - 1] == '\r';
+                            if (nextSize > MAX_LINE_BYTES && !trailingCrAtLimit) {
                                 flushBatch();
 
                                 throw new IllegalArgumentException(
@@ -187,13 +190,41 @@ public final class DurableAgentFileSource
                                 );
                             }
 
-                            line.write(value);
+                            line.write(rawBuffer, pos, chunkLen);
+                            offset += chunkLen;
+                            pos = limit;
+                            flushIfDue();
                             continue;
                         }
 
-                        String raw = decodeLine(
-                                line.toByteArray()
-                        );
+                        int segmentLen = newlineIndex - pos;
+                        if (segmentLen > 0) {
+                            int nextSize = line.size() + segmentLen;
+                            boolean trailingCrAtLimit = nextSize == MAX_LINE_BYTES + 1
+                                    && rawBuffer[newlineIndex - 1] == '\r';
+                            if (nextSize > MAX_LINE_BYTES && !trailingCrAtLimit) {
+                                flushBatch();
+
+                                throw new IllegalArgumentException(
+                                        "Input line exceeds the 4 MiB limit."
+                                );
+                            }
+                        }
+
+                        String raw;
+                        if (line.size() == 0) {
+                            raw = decodeLine(rawBuffer, pos, segmentLen);
+                        } else {
+                            if (segmentLen > 0) {
+                                line.write(rawBuffer, pos, segmentLen);
+                            }
+                            byte[] lineBytes = line.toByteArray();
+                            raw = decodeLine(lineBytes, 0, lineBytes.length);
+                            line.reset();
+                        }
+
+                        offset += segmentLen + 1L;
+                        pos = newlineIndex + 1;
 
                         if (firstLine && raw.startsWith("\uFEFF")) {
                             throw new IllegalArgumentException(
@@ -204,7 +235,6 @@ public final class DurableAgentFileSource
                         appendEvent(raw, offset);
 
                         firstLine = false;
-                        line.reset();
                     }
                 }
 
@@ -319,20 +349,18 @@ public final class DurableAgentFileSource
         return bytes;
     }
 
-    private String decodeLine(byte[] bytes)
+    private String decodeLine(byte[] bytes, int offset, int length)
             throws IOException {
 
-        int length = bytes.length;
-
         // CRLF의 CR만 제거한다.
-        if (length > 0 && bytes[length - 1] == '\r') {
+        if (length > 0 && bytes[offset + length - 1] == '\r') {
             length--;
         }
 
         return StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes, 0, length))
+                .decode(ByteBuffer.wrap(bytes, offset, length))
                 .toString();
     }
 
